@@ -170,24 +170,75 @@ class StaticAvatarRenderer(AvatarRenderer):
 
         return frame
 
+    def set_caption(self, text: str):
+        """Set caption text to overlay on frames."""
+        import time
+        self._caption = text
+        self._caption_ts = time.time()
+
     async def generate_frame(self, audio_data: Optional[np.ndarray] = None) -> np.ndarray:
         """Generate a frame."""
-        if self._static_image is not None:
-            return self._resize_frame(self._static_image)
+        import time
 
-        if self._video_cap is not None:
+        if self._static_image is not None:
+            frame = self._resize_frame(self._static_image.copy())
+        elif self._video_cap is not None:
             ret, frame = self._video_cap.read()
             if ret:
-                return self._resize_frame(frame)
+                frame = self._resize_frame(frame)
             else:
-                # Loop video
                 self._video_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                 ret, frame = self._video_cap.read()
-                if ret:
-                    return self._resize_frame(frame)
+                frame = self._resize_frame(frame) if ret else self._resize_frame(self._create_default_avatar())
+        else:
+            frame = self._resize_frame(self._create_default_avatar())
 
-        # Fallback
-        return self._resize_frame(self._create_default_avatar())
+        # Draw caption overlay if active (expires after 5 seconds)
+        caption = getattr(self, '_caption', '')
+        caption_ts = getattr(self, '_caption_ts', 0)
+        if caption and (time.time() - caption_ts) < 5.0:
+            frame = self._draw_caption(frame, caption)
+
+        return frame
+
+    def _draw_caption(self, frame: np.ndarray, text: str) -> np.ndarray:
+        """Draw caption text with semi-transparent background at bottom of frame."""
+        h, w = frame.shape[:2]
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale = 0.9
+        thickness = 2
+        padding = 12
+
+        # Word-wrap
+        words = text.split()
+        lines = []
+        line = ""
+        for word in words:
+            test = (line + " " + word).strip()
+            (tw, _), _ = cv2.getTextSize(test, font, font_scale, thickness)
+            if tw > w - padding * 2 and line:
+                lines.append(line)
+                line = word
+            else:
+                line = test
+        if line:
+            lines.append(line)
+
+        line_height = cv2.getTextSize("A", font, font_scale, thickness)[0][1] + 10
+        box_h = len(lines) * line_height + padding * 2
+        y0 = h - box_h - 20
+
+        # Semi-transparent black background
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (padding, y0), (w - padding, h - 20), (0, 0, 0), -1)
+        cv2.addWeighted(overlay, 0.55, frame, 0.45, 0, frame)
+
+        # Draw each line of text
+        for i, line_text in enumerate(lines):
+            y = y0 + padding + (i + 1) * line_height
+            cv2.putText(frame, line_text, (padding * 2, y), font, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
+
+        return frame
 
     async def stream(self, audio_queue: Optional[asyncio.Queue] = None) -> AsyncIterator[np.ndarray]:
         """Stream frames."""
@@ -200,6 +251,8 @@ class StaticAvatarRenderer(AvatarRenderer):
 
     async def start(self):
         """Start the renderer."""
+        self._caption = ''
+        self._caption_ts = 0.0
         await self._load_source()
         await super().start()
 
@@ -209,6 +262,7 @@ class StaticAvatarRenderer(AvatarRenderer):
         if self._video_cap is not None:
             self._video_cap.release()
             self._video_cap = None
+
 
 
 class SadTalkerRenderer(AvatarRenderer):

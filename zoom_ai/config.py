@@ -44,6 +44,11 @@ class Settings(BaseSettings):
     avatar_image_path: str = Field(default="./assets/avatar.png", alias="AVATAR_IMAGE_PATH")
     avatar_video_path: str = Field(default="./assets/avatar_idle.mp4", alias="AVATAR_VIDEO_PATH")
 
+    # TalkingHead 3D Avatar Configuration
+    talking_head_ws_port: int = Field(default=8765, alias="TALKING_HEAD_WS_PORT")
+    talking_head_avatar_url: str = Field(default="/avatars/mpfb.glb", alias="TALKING_HEAD_AVATAR_URL")
+    talking_head_bg_color: str = Field(default="green", alias="TALKING_HEAD_BG_COLOR")
+
     # Virtual Camera
     virtual_camera_device: str = Field(default="/dev/video0", alias="VIRTUAL_CAMERA_DEVICE")
     v4l2loopback_devices: int = Field(default=4, alias="V4L2LOOPBACK_DEVICES")
@@ -72,7 +77,7 @@ class Settings(BaseSettings):
     @classmethod
     def validate_avatar_model(cls, v: str) -> str:
         """Validate avatar model choice."""
-        valid_models = {"sadtalker", "musetalk", "static"}
+        valid_models = {"sadtalker", "musetalk", "static", "talkinghead"}
         if v.lower() not in valid_models:
             return "static"
         return v.lower()
@@ -87,9 +92,29 @@ class Settings(BaseSettings):
         """Get log directory as Path object."""
         return Path(self.log_path)
 
+    
+    # --- AI Brain & Orchestrator Settings ---
+    llm_provider: str = Field(default="openai", description="LLM provider (gemini/openai/ollama)")
+    openai_api_key: Optional[str] = Field(default=None, description="OpenAI/OpenRouter API Key")
+    openai_base_url: Optional[str] = Field(default="https://openrouter.ai/api/v1", description="OpenAI Base URL")
+    openai_model: str = Field(default="deepseek/deepseek-chat", description="Model name")
+    
+    wake_mode: str = Field(default="keyword", description="Wake up mode: keyword or always")
+    wake_words: str = Field(default="ai bot", description="Comma separated wake words")
+    wake_fuzzy_threshold: float = Field(default=0.62, description="Fuzzy match threshold (0.0-1.0) for wake detection")
+    response_language: str = Field(default="en", description="Fixed language for AI responses")
+    
+    listening_timeout: float = Field(default=30.0, description="Max time to wait for complete query")
+    silence_timeout: float = Field(default=2.0, description="Silence duration to trigger thinking")
+    echo_cooldown: float = Field(default=1.5, description="Cooldown after speaking to prevent echo")
+    
+    deepgram_api_key: Optional[str] = Field(default=None, description="Deepgram API Key for real-time STT")
+
     model_config = SettingsConfigDict(
-        extra="ignore",
-        case_sensitive=False
+        env_file=".env",
+        env_file_encoding="utf-8",
+        # Ignore extra attributes from the environment
+        extra="ignore"
     )
 
 

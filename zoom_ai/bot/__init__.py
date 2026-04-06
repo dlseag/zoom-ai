@@ -16,6 +16,7 @@ from zoom_ai.camera import VirtualCamera, FrameBuffer
 from zoom_ai.config import settings, setup_logging
 from zoom_ai.tts import TTSManager
 from zoom_ai.captions import ZoomCaptionsReader, CaptionEvent, CaptionsLogger
+from zoom_ai.wlk_captions import WhisperLiveKitStreamer, WhisperLiveKitServer, WLKCaptionEvent
 
 
 class ZoomBot:
@@ -62,6 +63,18 @@ class ZoomBot:
         )
         self._captions_logger = CaptionsLogger(output_file=f"./logs/captions_{self.bot_name.replace(' ', '_')}.txt")
 
+        # WhisperLiveKit: server + streamer (primary real-time caption source)
+        self._wlk_server = WhisperLiveKitServer(
+            model_size="base",
+            language="zh",
+            diarization=False,
+        )
+        self._wlk_streamer = WhisperLiveKitStreamer(
+            server_url="ws://localhost:8000/asr",
+            language="zh",
+            diarization=False,
+        )
+
         # Runtime state
         self._is_running = False
         self._frame_buffer = FrameBuffer()
@@ -97,9 +110,37 @@ class ZoomBot:
         self._is_running = True
         self._stream_task = asyncio.create_task(self._stream_frames())
 
-        # Start captions reader
+        # Start browser captions reader (Zoom DOM - fallback if CC enabled)
         self._captions_reader.on_caption(self._on_caption_received)
         await self._captions_reader.start()
+
+        # Start WhisperLiveKit (primary real-time caption source)
+        logger.info("Connecting to WhisperLiveKit...")
+        try:
+            # Check if a WLK server is already running on the port
+            wlk_already_running = False
+            try:
+                import socket
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.settimeout(1)
+                result = sock.connect_ex(('localhost', 8000))
+                sock.close()
+                wlk_already_running = (result == 0)
+            except Exception:
+                pass
+
+            if wlk_already_running:
+                logger.info("Found existing WLK server on port 8000, connecting...")
+            else:
+                logger.info("No WLK server found, starting one...")
+                await self._wlk_server.start()
+
+            self._wlk_streamer.on_caption(self._on_audio_caption_received)
+            await self._wlk_streamer.start()
+            self._audio_task = asyncio.create_task(self._run_audio_captions())
+            logger.info("WhisperLiveKit connected — speak into your mic to see captions")
+        except Exception as e:
+            logger.warning(f"WLK failed to start (will use DOM captions only): {e}")
 
         # Join Zoom meeting
         await self._join_meeting()
@@ -126,7 +167,23 @@ class ZoomBot:
         # Leave meeting
         await self._leave_meeting()
 
-        # Stop captions reader
+        # Stop audio captions
+        if hasattr(self, '_audio_task'):
+            self._audio_task.cancel()
+            try:
+                await self._audio_task
+            except asyncio.CancelledError:
+                pass
+        try:
+            await self._wlk_streamer.stop()
+        except Exception:
+            pass
+        try:
+            await self._wlk_server.stop()
+        except Exception:
+            pass
+
+        # Stop browser DOM captions reader
         await self._captions_reader.stop()
 
         # Stop components
@@ -227,7 +284,41 @@ class ZoomBot:
         """Handle received caption event."""
         self._captions.append(event)
         self._captions_logger.on_caption(event)
-        logger.debug(f"Caption received: [{event.speaker or 'Unknown'}] {event.text[:50]}...")
+        logger.info(f"Caption received: [{event.speaker or 'Unknown'}] {event.text[:80]}")
+
+        # Push caption text to avatar overlay
+        caption_text = f"{event.speaker}: {event.text}" if event.speaker else event.text
+        try:
+            self._avatar.set_caption(caption_text)
+        except AttributeError:
+            pass  # Renderer type doesn't support captions
+
+    def _on_audio_caption_received(self, event):
+        """Handle caption from local microphone Whisper transcription."""
+        text = event.text if hasattr(event, 'text') else str(event)
+        if not text or not text.strip():
+            return
+
+        logger.info(f"[MIC] Caption: {text.strip()[:80]}")
+
+        # Push to avatar overlay
+        try:
+            self._avatar.set_caption(text.strip())
+        except AttributeError:
+            pass
+
+        # Also store as a CaptionEvent
+        caption_event = CaptionEvent(text=text.strip(), speaker="MIC")
+        self._captions.append(caption_event)
+        self._captions_logger.on_caption(caption_event)
+
+    async def _run_audio_captions(self):
+        """Keep audio caption reader alive in the background."""
+        try:
+            while self._is_running:
+                await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            pass
 
     async def get_captions(self) -> AsyncIterator[CaptionEvent]:
         """

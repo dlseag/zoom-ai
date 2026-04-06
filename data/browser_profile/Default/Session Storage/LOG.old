@@ -1,0 +1,17 @@
+2026/03/31-22:03:43.937 2de89 Reusing MANIFEST /Users/david/Documents/zoom-ai/data/browser_profile/Default/Session Storage/MANIFEST-000001
+2026/03/31-22:03:43.938 2de89 Recovering log #13
+2026/03/31-22:03:43.938 2de89 Level-0 table #16: started
+2026/03/31-22:03:43.943 2de89 Level-0 table #16: 277707 bytes OK
+2026/03/31-22:03:43.948 2de89 Delete type=0 #13
+2026/03/31-22:03:43.950 2de8c Compacting 4@0 + 1@1 files
+2026/03/31-22:03:43.959 2de8c Generated table #18@0: 10 keys, 832453 bytes
+2026/03/31-22:03:43.959 2de8c Compacted 4@0 + 1@1 files => 832453 bytes
+2026/03/31-22:03:43.960 2de8c compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/03/31-22:03:43.960 2de8c Delete type=2 #14
+2026/03/31-22:03:43.960 2de8c Delete type=2 #16
+2026/03/31-22:03:43.960 2de8c Delete type=2 #7
+2026/03/31-22:03:43.960 2de8c Delete type=2 #11
+2026/03/31-22:03:43.960 2de8c Delete type=2 #9
+2026/03/31-22:05:48.182 2de8c Level-0 table #20: started
+2026/03/31-22:05:48.193 2de8c Level-0 table #20: 555949 bytes OK
+2026/03/31-22:05:48.195 2de8c Delete type=0 #17

@@ -118,62 +118,60 @@ class WhisperLiveKitClient:
         logger.info("WhisperLiveKit client stopped")
 
     async def _receive_loop(self):
-        """Receive and process messages from the server."""
+        """Receive and process messages from the server.
+
+        Zoom-style logic:
+        - buffer_transcription → send full text as partial (is_final=False)
+          for in-place overwrite on screen (fast typing + auto-correction)
+        - lines array grows → send new finalized line (is_final=True)
+          to commit to history
+        """
         message_count = 0
-        last_processed_text = ""  # Track last processed text to extract delta only
+        previous_lines = []
+        last_buffer = ""
 
         while self._is_running:
             try:
                 message = await self._websocket.recv()
 
                 if isinstance(message, bytes):
-                    # Binary data (audio or other)
                     message_count += 1
                     if message_count <= 2:
                         logger.debug(f"Received binary message #{message_count}: {len(message)} bytes")
                     continue
 
-                # Parse JSON response
                 try:
                     data = json.loads(message)
                     logger.debug(f"Received JSON: {data}")
 
-                    # Handle WLK server response format
-                    status = data.get("status", "")
+                    lines = data.get("lines", [])
 
-                    # Check for transcription in buffer_transcription field
+                    # 1. Output newly finalized lines (lines that were finalized since the last message)
+                    if len(lines) > len(previous_lines) and len(previous_lines) > 0:
+                        finalized_idx = len(previous_lines) - 1
+                        for i in range(finalized_idx, len(lines) - 1):
+                            line_text = lines[i].get("text", "").strip()
+                            speaker_id = lines[i].get("speaker", -2)
+                            if line_text:
+                                await self._handle_transcription_text(
+                                    line_text, data, speaker_id, is_final=True
+                                )
+                        last_buffer = ""  # Reset buffer tracking after finalization
+
+                    # 2. Extract active partial transcription
+                    # WhisperLiveKit updates both buffer_transcription OR simply modifies the LAST line directly
                     buffer_text = data.get("buffer_transcription", "").strip()
+                    if not buffer_text and len(lines) > 0:
+                        buffer_text = lines[-1].get("text", "").strip()
 
-                    if buffer_text and buffer_text != last_processed_text:
-                        # Extract only new text (delta)
-                        if buffer_text.startswith(last_processed_text):
-                            new_text = buffer_text[len(last_processed_text):].strip()
-                        else:
-                            # Text doesn't start with previous (possible reset/correction)
-                            new_text = buffer_text
+                    if buffer_text and buffer_text != last_buffer:
+                        last_buffer = buffer_text
+                        speaker_id = lines[-1].get("speaker", -2) if len(lines) > 0 else -2
+                        await self._handle_transcription_text(
+                            buffer_text, data, speaker_id, is_final=False
+                        )
 
-                        if new_text:
-                            last_processed_text = buffer_text
-                            await self._handle_transcription_text(new_text, data)
-                    elif status == "active_transcription":
-                        # Check lines array for transcriptions
-                        lines = data.get("lines", [])
-                        for line in lines:
-                            line_text = line.get("text", "").strip()
-                            if line_text and line_text != last_processed_text:
-                                # Extract only new text (delta)
-                                if line_text.startswith(last_processed_text):
-                                    new_text = line_text[len(last_processed_text):].strip()
-                                else:
-                                    new_text = line_text
-
-                                if new_text:
-                                    last_processed_text = line_text
-                                    speaker_id = line.get("speaker", -2)
-                                    await self._handle_transcription_text(new_text, data, speaker_id)
-                    elif status in ["no_audio_detected", "active_transcription"]:
-                        # Still processing, no new transcription
-                        pass
+                    previous_lines = lines
 
                 except json.JSONDecodeError:
                     logger.debug(f"Received non-JSON text: {message[:100]}")
@@ -188,7 +186,7 @@ class WhisperLiveKitClient:
                 logger.error(f"Error in receive loop: {e}")
                 await asyncio.sleep(1)
 
-    async def _handle_transcription_text(self, text: str, data: dict, speaker_id: int = -2):
+    async def _handle_transcription_text(self, text: str, data: dict, speaker_id: int = -2, is_final: bool = True):
         """Handle transcription text from server."""
         if not text or len(text) < 1:
             return
@@ -207,10 +205,13 @@ class WhisperLiveKitClient:
             speaker=speaker,
             confidence=data.get("confidence", 0.0),
             language=data.get("language", self.language),
-            is_final=True,
+            is_final=is_final,
         )
 
-        logger.info(f"[WLK] [{speaker or 'Unknown'}] {text}")
+        if is_final:
+            logger.info(f"[WLK] [{speaker or 'Unknown'}] {text}")
+        else:
+            logger.debug(f"[WLK partial] {text}")
 
         # Trigger callback
         if self._on_caption:
@@ -247,6 +248,8 @@ class WhisperLiveKitClient:
         """
         Send audio data to the server.
 
+        Sends Float32 PCM bytes, matching the browser AudioWorklet format.
+
         Args:
             audio_data: Audio data as numpy array (int16 or float32).
         """
@@ -255,20 +258,17 @@ class WhisperLiveKitClient:
             return
 
         try:
-            # Ensure audio is float32 and normalized to [-1.0, 1.0]
-            if audio_data.dtype == np.int16:
-                audio_data = audio_data.astype(np.float32) / 32768.0
-            elif audio_data.dtype != np.float32:
-                audio_data = audio_data.astype(np.float32)
+            # The wlk server with --pcm-input expects s16le (16-bit signed integer little-endian)
+            if audio_data.dtype == np.float32 or audio_data.dtype == np.float64:
+                # Clamp to [-1.0, 1.0] before converting
+                audio_data = np.clip(audio_data, -1.0, 1.0)
+                audio_data = (audio_data * 32767.0).astype(np.int16)
+            elif audio_data.dtype != np.int16:
+                # Fallback format conversion
+                audio_data = audio_data.astype(np.int16)
 
-            # Clamp to valid range
-            audio_data = np.clip(audio_data, -1.0, 1.0)
-
-            # Convert to int16 PCM for WLK
-            audio_int16 = (audio_data * 32767).astype(np.int16)
-
-            # Send as bytes
-            await self._websocket.send(audio_int16.tobytes())
+            # Send as s16le bytes
+            await self._websocket.send(audio_data.tobytes())
 
         except Exception as e:
             logger.error(f"Error sending audio: {e}")
@@ -286,6 +286,8 @@ class WhisperLiveKitStreamer:
         server_url: str = "ws://localhost:8000/asr",
         language: str = "zh",
         diarization: bool = False,
+        audio_device: Optional[str] = None,
+        monitor_device: Optional[str] = None,
     ):
         """
         Initialize WhisperLiveKit streamer.
@@ -294,10 +296,14 @@ class WhisperLiveKitStreamer:
             server_url: WebSocket URL of the WLK server.
             language: Language code.
             diarization: Enable speaker identification (requires NeMo).
+            audio_device: Audio input device name. None = system default.
+            monitor_device: Output device to forward captured audio for monitoring.
         """
         self.server_url = server_url
         self.language = language
         self.diarization = diarization
+        self.audio_device = audio_device
+        self.monitor_device = monitor_device
 
         self._client = WhisperLiveKitClient(
             server_url=server_url,
@@ -306,11 +312,22 @@ class WhisperLiveKitStreamer:
         )
         self._audio_capturer = None
         self._is_running = False
+        self._is_muted = False
         self._stream_task: Optional[asyncio.Task] = None
 
     def on_caption(self, callback: Callable[[WLKCaptionEvent], None]):
         """Register a callback for caption events."""
         self._client.on_caption(callback)
+
+    def mute(self):
+        """Pause sending audio to WLK (prevents echo pollution)."""
+        self._is_muted = True
+        logger.info("[WLK] Audio stream MUTED (bot speaking)")
+
+    def unmute(self):
+        """Resume sending audio to WLK."""
+        self._is_muted = False
+        logger.info("[WLK] Audio stream UNMUTED")
 
     async def start(self):
         """Start streaming."""
@@ -319,7 +336,11 @@ class WhisperLiveKitStreamer:
         # Start audio capture
         from zoom_ai.audio_captions import AudioCapturer
 
-        self._audio_capturer = AudioCapturer(sample_rate=16000, channels=1)
+        self._audio_capturer = AudioCapturer(
+            sample_rate=16000, channels=1,
+            device=self.audio_device,
+            monitor_device=self.monitor_device,
+        )
         self._audio_capturer.start()
 
         # Connect to WLK server
@@ -355,33 +376,45 @@ class WhisperLiveKitStreamer:
         """Stream audio to WLK server."""
         logger.info("Audio streaming loop started")
 
-        chunk_duration_ms = 500  # 500ms chunks
+        chunk_duration_ms = 100  # 100ms chunks for smoother streaming
         chunk_count = 0
         sent_count = 0
+        last_stats_time = asyncio.get_event_loop().time()
 
         while self._is_running:
             try:
-                # Get audio chunk
-                audio = self._audio_capturer.get_audio_chunk(chunk_duration_ms)
+                # CRITICAL: get_audio_chunk uses blocking queue.Queue.get().
+                # Must run in a thread to avoid starving the asyncio event loop,
+                # which would prevent _receive_loop from processing WLK responses.
+                audio = await asyncio.to_thread(
+                    self._audio_capturer.get_audio_chunk, chunk_duration_ms
+                )
 
                 if audio is not None and len(audio) > 0:
                     chunk_count += 1
-                    # Check energy threshold
                     energy = np.mean(np.abs(audio))
 
-                    # Log first few chunks for debugging
-                    if chunk_count <= 5:
-                        logger.debug(f"Audio chunk {chunk_count}: {len(audio)} samples, energy: {energy:.6f}, dtype: {audio.dtype}")
+                    # Skip sending when muted (bot is speaking)
+                    if self._is_muted:
+                        # Still consume audio to keep the buffer drained
+                        continue
 
-                    # Lower threshold for testing (0.0001 instead of 0.001)
-                    if energy > 0.0001:  # Skip silence
-                        await self._client.send_audio(audio)
-                        sent_count += 1
+                    # Send ALL audio to WLK (it has its own VAD)
+                    await self._client.send_audio(audio)
+                    sent_count += 1
 
-                        if sent_count <= 3:
-                            logger.info(f"Sent audio chunk {sent_count}: energy={energy:.6f}")
+                    # Log first 5 chunks for startup debugging
+                    if sent_count <= 5:
+                        logger.info(f"Sent audio chunk {sent_count}: {len(audio)} samples, energy={energy:.6f}")
 
-                await asyncio.sleep(0.05)  # Small delay
+                    # Periodic stats every 10 seconds
+                    now = asyncio.get_event_loop().time()
+                    if now - last_stats_time > 10:
+                        logger.info(f"[Stream] chunks={chunk_count}, sent={sent_count}, last_energy={energy:.6f}")
+                        last_stats_time = now
+
+                else:
+                    await asyncio.sleep(0.01)  # Only sleep when no audio available
 
             except asyncio.CancelledError:
                 break

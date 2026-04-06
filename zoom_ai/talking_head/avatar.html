@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Zoom AI - TalkingHead Avatar</title>
+  <link rel="stylesheet" href="/static/style.css">
+
+  <!--
+    Import Map: Three.js from CDN, TalkingHead modules from local server.
+    The local modules are served by the Python aiohttp server.
+  -->
+  <script type="importmap">
+  { "imports":
+    {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js/+esm",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/",
+      "talkinghead": "/modules/talkinghead.mjs"
+    }
+  }
+  </script>
+
+  <script type="module">
+    import { TalkingHead } from "talkinghead";
+
+    // ── Configuration from URL params ──
+    const params = new URLSearchParams(window.location.search);
+    const WS_URL = params.get('ws') || `ws://${window.location.host}/ws`;
+    const AVATAR_URL = params.get('avatar') || '/avatars/mpfb.glb';
+    const AVATAR_BODY = params.get('body') || 'M';
+    const BG_MODE = params.get('bg') || 'green';       // green | dark | transparent
+    const VIEW = params.get('view') || 'upper';         // full | mid | upper | head
+    const SHOW_STATUS = params.get('status') !== 'hide';
+    const SHOW_SUBTITLES = params.get('subtitles') !== 'hide';
+
+    // Apply background mode
+    if (BG_MODE === 'transparent') document.body.classList.add('transparent');
+    else if (BG_MODE === 'dark') document.body.classList.add('dark');
+    if (!SHOW_STATUS) document.body.classList.add('obs-clean');
+
+    let head;
+    let ws;
+    let reconnectTimer;
+    let audioCtx;
+
+    // ── DOM refs ──
+    const nodeAvatar = document.getElementById('avatar');
+    const nodeStatus = document.getElementById('status');
+    const nodeStatusText = document.getElementById('status-text');
+    const nodeLoading = document.getElementById('loading');
+    const nodeSubtitles = document.getElementById('subtitles');
+
+    // ── Status helpers ──
+    function setStatus(state, text) {
+      nodeStatus.className = state;
+      nodeStatusText.textContent = text;
+    }
+
+    // ── AudioContext init ──
+    function ensureAudioCtx() {
+      if (!audioCtx) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      }
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume();
+      }
+      return audioCtx;
+    }
+
+    // ── Decode base64 audio to AudioBuffer ──
+    async function decodeBase64Audio(base64Data) {
+      const ctx = ensureAudioCtx();
+      const binaryStr = atob(base64Data);
+      const bytes = new Uint8Array(binaryStr.length);
+      for (let i = 0; i < binaryStr.length; i++) {
+        bytes[i] = binaryStr.charCodeAt(i);
+      }
+      return await ctx.decodeAudioData(bytes.buffer);
+    }
+
+    /**
+     * Simplified pinyin mapping for common Chinese initials/finals.
+     * The English lipsync module uses letter-to-sound rules for English text.
+     * Chinese characters are not in its ruleset, so we convert to romanized
+     * approximations that produce reasonable mouth shapes.
+     */
+    const CJK_PHONEME_MAP = {
+      // Map common Chinese syllable patterns to English-like phonetic words
+      // that produce good viseme (mouth shape) results
+      '你': 'nee', '好': 'how', '我': 'woh', '是': 'shir',
+      '的': 'duh', '了': 'luh', '在': 'zai', '不': 'boo',
+      '有': 'yo', '人': 'ren', '这': 'juh', '来': 'lai',
+      '他': 'tah', '她': 'tah', '们': 'men', '会': 'hway',
+      '就': 'joe', '也': 'yeh', '到': 'dow', '说': 'shwo',
+      '要': 'yow', '和': 'huh', '对': 'dway', '中': 'jong',
+      '大': 'dah', '能': 'nung', '那': 'nah', '个': 'guh',
+      '上': 'shong', '下': 'shah', '出': 'choo', '很': 'hen',
+      '多': 'dwoh', '可': 'kuh', '以': 'ee', '年': 'nien',
+      '时': 'shir', '过': 'gwoh', '还': 'hai', '家': 'jah',
+      '学': 'shweh', '生': 'shung', '自': 'zir', '己': 'jee',
+      '什': 'shen', '么': 'muh', '做': 'zwoh', '看': 'kan',
+      '想': 'shong', '去': 'chee', '让': 'rong', '把': 'bah',
+      '吧': 'bah', '吗': 'mah', '呢': 'nuh', '啊': 'ah',
+      '哦': 'oh', '嗯': 'hmm', '给': 'gay', '得': 'duh',
+      '着': 'juh', '只': 'jir', '从': 'tsong', '开': 'kai',
+      '始': 'shir', '现': 'shien', '用': 'yong', '知': 'jir',
+      '道': 'dow', '高': 'gow', '兴': 'shing', '认': 'ren',
+      '识': 'shir', '助': 'joo', '手': 'show',
+      '问': 'wen', '题': 'tee', '回': 'hway', '答': 'dah',
+      '工': 'gong', '作': 'zwoh', '欢': 'hwan', '迎': 'ying',
+      '如': 'roo', '果': 'gwoh', '已': 'ee', '经': 'jing',
+      '为': 'way', '因': 'yin', '所': 'swoh',
+    };
+
+    /**
+     * Convert a Chinese character to a phonetic English-like word.
+     * Falls back to a generic open-mouth syllable for unknown chars.
+     */
+    function cjkToPhonetic(char) {
+      return CJK_PHONEME_MAP[char] || 'ah';
+    }
+
+    /**
+     * Estimate word-level timings from text and audio duration.
+     * TalkingHead's lipsync module needs words + wtimes + wdurations
+     * to convert text into viseme mouth shapes.
+     * For Chinese text, characters are converted to phonetic approximations
+     * since the English lipsync module only handles Latin letters.
+     */
+    function estimateWordTimings(text, audioDurationMs) {
+      const words = [];
+      // Strip punctuation for word extraction
+      const cleanText = text.replace(/[，。！？、；：""''（）《》\u3000\s,.!?;:"'()\[\]{}]/g, ' ');
+
+      for (const segment of cleanText.split(/\s+/)) {
+        if (!segment) continue;
+        if (/[\u4e00-\u9fff\u3400-\u4dbf]/.test(segment)) {
+          // Convert each CJK character to a phonetic English-like word
+          for (const char of segment) {
+            if (/[\u4e00-\u9fff\u3400-\u4dbf]/.test(char)) {
+              words.push(cjkToPhonetic(char));
+            }
+          }
+        } else {
+          words.push(segment);
+        }
+      }
+
+      if (words.length === 0) return null;
+
+      // Leave margin at start/end for natural pacing
+      const margin = Math.min(200, audioDurationMs * 0.05);
+      const effectiveDuration = audioDurationMs - margin * 2;
+      const wordDuration = effectiveDuration / words.length;
+
+      const wtimes = [];
+      const wdurations = [];
+      for (let i = 0; i < words.length; i++) {
+        wtimes.push(margin + i * wordDuration);
+        wdurations.push(wordDuration * 0.9);
+      }
+
+      return { words, wtimes, wdurations };
+    }
+
+    // ── WebSocket connection ──
+    function connectWebSocket() {
+      setStatus('connecting', 'Connecting...');
+
+      ws = new WebSocket(WS_URL);
+
+      ws.onopen = () => {
+        console.log('[WS] Connected to', WS_URL);
+        setStatus('connected', 'Connected');
+        clearTimeout(reconnectTimer);
+
+        ws.send(JSON.stringify({
+          type: 'client_info',
+          data: { ready: true, avatar_loaded: !!head }
+        }));
+      };
+
+      ws.onmessage = async (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          await handleMessage(msg);
+        } catch (err) {
+          console.error('[WS] Message parse error:', err);
+        }
+      };
+
+      ws.onclose = () => {
+        setStatus('disconnected', 'Disconnected');
+        reconnectTimer = setTimeout(connectWebSocket, 3000);
+      };
+
+      ws.onerror = (err) => {
+        console.error('[WS] Error:', err);
+      };
+    }
+
+    // ── Audio Segment Queue for streaming pipeline ──
+    const segmentQueue = [];
+    let isPlayingSegment = false;
+
+    async function playNextSegment() {
+      if (segmentQueue.length === 0) {
+        isPlayingSegment = false;
+        return;
+      }
+
+      isPlayingSegment = true;
+      const seg = segmentQueue.shift();
+
+      try {
+        const audioBuffer = await decodeBase64Audio(seg.audio);
+        const audioObj = { audio: audioBuffer };
+
+        // Estimate word timings for lip-sync
+        if (seg.text) {
+          const durationMs = audioBuffer.duration * 1000;
+          const estimated = estimateWordTimings(seg.text, durationMs);
+          if (estimated) {
+            audioObj.words = estimated.words;
+            audioObj.wtimes = estimated.wtimes;
+            audioObj.wdurations = estimated.wdurations;
+          }
+        }
+
+        const opt = {};
+        if (seg.lipsyncLang) opt.lipsyncLang = seg.lipsyncLang;
+        if (seg.avatarMood) opt.avatarMood = seg.avatarMood;
+
+        // Show subtitle
+        if (SHOW_SUBTITLES && seg.text) {
+          nodeSubtitles.textContent = seg.text;
+          nodeSubtitles.classList.add('visible');
+        }
+
+        // Play audio via TalkingHead
+        head.speakAudio(audioObj, opt);
+
+        // Wait for this segment to finish playing, then play next
+        const durationMs = audioBuffer.duration * 1000;
+        setTimeout(() => {
+          if (seg.isLast && SHOW_SUBTITLES) {
+            setTimeout(() => nodeSubtitles.classList.remove('visible'), 1500);
+          }
+          if (seg.isLast && ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'speak_finished' }));
+          }
+          playNextSegment();
+        }, durationMs + 100); // small buffer between segments
+
+      } catch (err) {
+        console.error('[Segment] Playback error:', err);
+        playNextSegment(); // Skip broken segment
+      }
+    }
+
+    // ── Handle incoming messages from Python backend ──
+    async function handleMessage(msg) {
+      if (!head) {
+        console.warn('[WS] Avatar not loaded, ignoring:', msg.type);
+        return;
+      }
+
+      switch (msg.type) {
+        case 'speak_audio_segment': {
+          // Insert segment in order by segmentIndex (concurrent TTS may arrive out-of-order)
+          const idx = msg.data.segmentIndex;
+          let inserted = false;
+          for (let i = 0; i < segmentQueue.length; i++) {
+            if (segmentQueue[i].segmentIndex > idx) {
+              segmentQueue.splice(i, 0, msg.data);
+              inserted = true;
+              break;
+            }
+          }
+          if (!inserted) segmentQueue.push(msg.data);
+          console.log(`[Segment] Queued #${idx} (queue: ${segmentQueue.length})`);
+          if (!isPlayingSegment) playNextSegment();
+          break;
+        }
+
+        case 'speak_audio': {
+          // Legacy: full audio in one shot (backward compatible)
+          const audioBuffer = await decodeBase64Audio(msg.data.audio);
+          const audioObj = { audio: audioBuffer };
+
+          // Use provided word timings, or estimate from text + audio duration
+          if (msg.data.words) {
+            audioObj.words = msg.data.words;
+            audioObj.wtimes = msg.data.wtimes;
+            audioObj.wdurations = msg.data.wdurations;
+          } else if (msg.data.text) {
+            // Auto-estimate word timings for lipsync
+            const durationMs = audioBuffer.duration * 1000;
+            const estimated = estimateWordTimings(msg.data.text, durationMs);
+            if (estimated) {
+              audioObj.words = estimated.words;
+              audioObj.wtimes = estimated.wtimes;
+              audioObj.wdurations = estimated.wdurations;
+              console.log(`[LipSync] Estimated ${estimated.words.length} words over ${durationMs.toFixed(0)}ms`);
+            }
+          }
+
+          // Use provided viseme data if available
+          if (msg.data.visemes) audioObj.visemes = msg.data.visemes;
+          if (msg.data.vtimes) audioObj.vtimes = msg.data.vtimes;
+          if (msg.data.vdurations) audioObj.vdurations = msg.data.vdurations;
+
+          const opt = {};
+          if (msg.data.lipsyncLang) opt.lipsyncLang = msg.data.lipsyncLang;
+          if (msg.data.avatarMood) opt.avatarMood = msg.data.avatarMood;
+
+          const onSubtitles = SHOW_SUBTITLES ? (subtitle) => {
+            if (subtitle) {
+              nodeSubtitles.textContent = subtitle;
+              nodeSubtitles.classList.add('visible');
+            }
+          } : null;
+
+          head.speakAudio(audioObj, opt, onSubtitles);
+
+          if (SHOW_SUBTITLES && msg.data.text) {
+            nodeSubtitles.textContent = msg.data.text;
+            nodeSubtitles.classList.add('visible');
+            setTimeout(() => {
+              nodeSubtitles.classList.remove('visible');
+            }, Math.max(3000, (msg.data.text.length * 150)));
+          }
+          break;
+        }
+
+        case 'mood': {
+          head.setMood(msg.data.mood || 'neutral');
+          break;
+        }
+
+        case 'gesture': {
+          head.playGesture(msg.data.name, msg.data.dur || 3, msg.data.mirror || false);
+          break;
+        }
+
+        case 'stop_speaking': {
+          head.stopSpeaking();
+          segmentQueue.length = 0; // Clear queue
+          isPlayingSegment = false;
+          nodeSubtitles.classList.remove('visible');
+          break;
+        }
+
+        case 'look_at': {
+          head.lookAt(msg.data.x || 0, msg.data.y || 0, msg.data.t || 1000);
+          break;
+        }
+
+        case 'emoji': {
+          head.speakEmoji(msg.data.emoji);
+          break;
+        }
+
+        case 'ping': {
+          ws.send(JSON.stringify({ type: 'pong' }));
+          break;
+        }
+
+        default:
+          console.warn('[WS] Unknown message type:', msg.type);
+      }
+    }
+
+    // ── Initialize avatar ──
+    document.addEventListener('DOMContentLoaded', async function() {
+      ensureAudioCtx();
+
+      try {
+        nodeLoading.textContent = 'Initializing TalkingHead...';
+
+        head = new TalkingHead(nodeAvatar, {
+          ttsEndpoint: null,
+          ttsApikey: null,
+          lipsyncModules: ["en"],
+          cameraView: VIEW,
+          avatarMood: "neutral",
+          modelFPS: 30,
+          audioCtx: ensureAudioCtx()
+        });
+
+        nodeLoading.textContent = 'Loading 3D avatar model...';
+        await head.showAvatar({
+          url: AVATAR_URL,
+          body: AVATAR_BODY,
+          avatarMood: 'neutral',
+          lipsyncLang: 'en'
+        }, (ev) => {
+          if (ev.lengthComputable) {
+            const pct = Math.min(100, Math.round(ev.loaded / ev.total * 100));
+            nodeLoading.textContent = `Loading avatar... ${pct}%`;
+          }
+        });
+
+        nodeLoading.classList.add('hidden');
+        console.log('[Avatar] Loaded successfully');
+
+        connectWebSocket();
+
+      } catch (error) {
+        console.error('[Avatar] Load error:', error);
+        nodeLoading.textContent = `Error: ${error.message}`;
+      }
+
+      document.addEventListener("visibilitychange", function() {
+        if (!head) return;
+        if (document.visibilityState === "visible") {
+          head.start();
+        } else {
+          head.stop();
+        }
+      });
+
+      document.addEventListener('click', ensureAudioCtx);
+      document.addEventListener('keydown', ensureAudioCtx);
+    });
+  </script>
+</head>
+
+<body>
+  <div id="avatar"></div>
+  <div id="status" class="disconnected">
+    <span class="dot"></span>
+    <span id="status-text">Waiting...</span>
+  </div>
+  <div id="loading">Initializing...</div>
+  <div id="subtitles"></div>
+</body>
+</html>

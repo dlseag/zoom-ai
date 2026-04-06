@@ -9,6 +9,7 @@ Supports multiple TTS providers:
 """
 
 import asyncio
+import os
 import tempfile
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -51,6 +52,33 @@ class TTSProvider(ABC):
         pass
 
 
+class PiperWrapperTTSProvider(TTSProvider):
+    """
+    Local Piper TTS provider using ultra-low latency ONNX inference.
+    """
+
+    def __init__(self, model_path: Path):
+        from zoom_ai.piper_tts import PiperStreamer
+        self.piper = PiperStreamer(str(model_path))
+
+    async def synthesize(self, text: str, output_path: Optional[str] = None) -> str:
+        if not output_path:
+            fd, output_path = tempfile.mkstemp(suffix=".wav")
+            import os
+            os.close(fd)
+            
+        wav_bytes = await asyncio.to_thread(self.piper.synthesize_wav, text)
+        with open(output_path, "wb") as f:
+            f.write(wav_bytes)
+            
+        return output_path
+
+    async def synthesize_stream(self, text: str):
+        # We can implement yielding chunks if needed in the future
+        wav_bytes = await asyncio.to_thread(self.piper.synthesize_wav, text)
+        yield wav_bytes
+
+
 class EdgeTTSProvider(TTSProvider):
     """
     Edge TTS provider using Microsoft Edge's free TTS API.
@@ -72,7 +100,8 @@ class EdgeTTSProvider(TTSProvider):
     async def synthesize(self, text: str, output_path: Optional[str] = None) -> str:
         """Synthesize speech using Edge TTS."""
         if output_path is None:
-            output_path = tempfile.mktemp(suffix=".mp3")
+            fd, output_path = tempfile.mkstemp(suffix=".mp3")
+            os.close(fd)
 
         communicate = self._communicate(text, self.voice)
 
@@ -115,7 +144,8 @@ class AzureTTSProvider(TTSProvider):
         import azure.cognitiveservices.speech as speechsdk
 
         if output_path is None:
-            output_path = tempfile.mktemp(suffix=".wav")
+            fd, output_path = tempfile.mkstemp(suffix=".wav")
+            os.close(fd)
 
         # Configure audio output
         audio_config = speechsdk.audio.AudioOutputConfig(filename=output_path)
@@ -183,7 +213,8 @@ class ElevenLabsTTSProvider(TTSProvider):
         import aiohttp
 
         if output_path is None:
-            output_path = tempfile.mktemp(suffix=".mp3")
+            fd, output_path = tempfile.mkstemp(suffix=".mp3")
+            os.close(fd)
 
         url = f"{self._base_url}/text-to-speech/{self.voice_id or '21m00Tcm4TlvDq8ikWAM'}"
 
@@ -241,6 +272,57 @@ class ElevenLabsTTSProvider(TTSProvider):
                     raise RuntimeError(f"ElevenLabs API error: {response.status}")
 
 
+class OpenAITTSProvider(TTSProvider):
+    """OpenAI TTS provider."""
+
+    def __init__(self, api_key: str, voice: Optional[str] = None, base_url: Optional[str] = None):
+        """
+        Initialize OpenAI TTS provider.
+
+        Args:
+            api_key: OpenAI API key.
+            voice: Voice ID (alloy, echo, fable, onyx, nova, shimmer). Uses default if None.
+        """
+        from openai import AsyncOpenAI
+
+        self.api_key = api_key
+        # Default to nova (a great female voice)
+        self.voice = voice or getattr(settings, 'tts_voice', None) or "nova"
+        
+        client_kwargs = {"api_key": self.api_key}
+        if base_url:
+            client_kwargs["base_url"] = base_url
+            
+        self.client = AsyncOpenAI(**client_kwargs)
+
+    async def synthesize(self, text: str, output_path: Optional[str] = None) -> str:
+        """Synthesize speech using OpenAI."""
+        if output_path is None:
+            fd, output_path = tempfile.mkstemp(suffix=".mp3")
+            os.close(fd)
+
+        response = await self.client.audio.speech.create(
+            model="tts-1",
+            voice=self.voice,
+            input=text
+        )
+
+        response.stream_to_file(output_path)
+        logger.debug(f"OpenAI TTS synthesized: {text[:50]}... -> {output_path}")
+        return output_path
+
+    async def synthesize_stream(self, text: str):
+        """Stream synthesized speech from OpenAI."""
+        response = await self.client.audio.speech.create(
+            model="tts-1",
+            voice=self.voice,
+            input=text
+        )
+
+        for chunk in response.iter_bytes(chunk_size=1024):
+            yield chunk
+
+
 class TTSManager:
     """
     Manager for TTS operations with automatic provider selection.
@@ -274,6 +356,16 @@ class TTSManager:
                 self._provider = ElevenLabsTTSProvider(
                     api_key=settings.elevenlabs_api_key
                 )
+            elif self.provider_name == "openai":
+                if not settings.openai_api_key:
+                    raise ValueError("OpenAI API key not configured")
+                self._provider = OpenAITTSProvider(
+                    api_key=settings.openai_api_key,
+                    base_url=settings.openai_base_url if "api.openai.com" in settings.openai_base_url or not settings.openai_base_url else None
+                )
+            elif self.provider_name == "piper":
+                model_path = Path("assets/models/en_US-hfc_female-medium.onnx")
+                self._provider = PiperWrapperTTSProvider(model_path)
             else:
                 raise ValueError(f"Unknown TTS provider: {self.provider_name}")
 

@@ -5,6 +5,7 @@ Uses Playwright to capture live captions from Zoom web client.
 """
 
 import asyncio
+from pathlib import Path
 from typing import AsyncIterator, Optional, Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -98,22 +99,24 @@ class ZoomCaptionsReader:
         """Start the captions reader and join the meeting."""
         logger.info(f"Starting captions reader for meeting {self.meeting_id}")
 
-        playwright = await async_playwright().start()
+        self._playwright = await async_playwright().start()
 
-        # Launch browser
-        self._browser = await playwright.chromium.launch(
+        # Use persistent profile so camera/settings are remembered
+        profile_dir = Path("./data/browser_profile")
+        profile_dir.mkdir(parents=True, exist_ok=True)
+
+        # Launch with persistent context (preserves camera selection etc.)
+        self._context = await self._playwright.chromium.launch_persistent_context(
+            user_data_dir=str(profile_dir),
             headless=self.headless,
             args=[
                 "--use-fake-ui-for-media-stream",
                 "--enable-features=WebRTC-H264WithOpenH264FFmpeg",
             ],
-        )
-
-        # Create context with media permissions
-        self._context = await self._browser.new_context(
             permissions=["camera", "microphone"],
             viewport={"width": 1280, "height": 720},
         )
+        self._browser = None  # persistent context doesn't have separate browser
 
         self._page = await self._context.new_page()
 
@@ -140,110 +143,229 @@ class ZoomCaptionsReader:
                 pass
 
         if self._page:
-            await self._page.close()
+            try:
+                await self._page.close()
+            except Exception:
+                pass
         if self._context:
-            await self._context.close()
+            try:
+                await self._context.close()
+            except Exception:
+                pass
         if self._browser:
-            await self._browser.close()
+            try:
+                await self._browser.close()
+            except Exception:
+                pass
+        if hasattr(self, '_playwright') and self._playwright:
+            try:
+                await self._playwright.stop()
+            except Exception:
+                pass
 
         logger.info("Captions reader stopped")
 
     async def _join_meeting(self):
-        """Join the Zoom meeting."""
+        """Join the Zoom meeting via web client."""
         logger.info(f"Joining Zoom meeting: {self.meeting_id}")
 
         # Navigate to Zoom meeting URL
         meeting_url = f"https://zoom.us/wc/join/{self.meeting_id}"
-        await self._page.goto(meeting_url, wait_until="domcontentloaded", timeout=30000)
+        await self._page.goto(meeting_url, wait_until="domcontentloaded", timeout=60000)
 
-        # Wait for page to load
-        await asyncio.sleep(3)
+        # Wait for page to fully render
+        await asyncio.sleep(5)
 
-        # Try multiple ways to join
-        joined = False
+        # Debug: log page title and URL
+        title = await self._page.title()
+        url = self._page.url
+        logger.info(f"Page loaded: title='{title}', url='{url}'")
 
-        # Method 1: Try "Join from Browser" button
-        if not joined:
-            try:
-                # Various text patterns for the button
-                join_patterns = [
-                    "button:has-text('Join from Browser')",
-                    "button:has-text('从浏览器加入')",
-                    "button:has-text('加入会议')",
-                    "a:has-text('Join from Browser')",
-                    "[data-action='joinFromBrowser']",
-                    ".join-from-browser",
-                ]
-
-                for pattern in join_patterns:
-                    try:
-                        await self._page.click(pattern, timeout=3000)
-                        logger.info(f"Clicked join button with pattern: {pattern}")
-                        joined = True
-                        await asyncio.sleep(2)
-                        break
-                    except Exception:
-                        continue
-            except Exception as e:
-                logger.debug(f"Method 1 failed: {e}")
-
-        # Method 2: Look for name input directly
-        if not joined:
-            try:
-                name_input = await self._page.wait_for_selector("input[name='uname'], input[placeholder*='name'], input[placeholder*='Name'], input[type='text']", timeout=5000)
-                if name_input:
-                    await name_input.fill(self.display_name)
-                    await asyncio.sleep(0.5)
-                    joined = True
-            except Exception as e:
-                logger.debug(f"Method 2 failed: {e}")
-
-        # Method 3: Fill in password if present
+        # Debug: dump all visible input fields on the page
         try:
-            password_input = await self._page.wait_for_selector("input[type='password'], input[name='pass']", timeout=3000)
-            if password_input and self.meeting_password:
-                await password_input.fill(self.meeting_password)
-                await asyncio.sleep(0.5)
+            inputs = await self._page.query_selector_all("input")
+            for i, inp in enumerate(inputs):
+                inp_type = await inp.get_attribute("type") or "?"
+                inp_name = await inp.get_attribute("name") or "?"
+                inp_id = await inp.get_attribute("id") or "?"
+                inp_placeholder = await inp.get_attribute("placeholder") or "?"
+                inp_aria = await inp.get_attribute("aria-label") or "?"
+                is_visible = await inp.is_visible()
+                logger.info(f"  input[{i}]: type={inp_type}, name={inp_name}, id={inp_id}, placeholder={inp_placeholder}, aria-label={inp_aria}, visible={is_visible}")
+        except Exception as e:
+            logger.warning(f"Failed to dump inputs: {e}")
 
-                # Click submit/join button
-                submit_patterns = [
-                    "button:has-text('Join')",
-                    "button:has-text('加入')",
-                    "button[type='submit']",
-                    "#joinBtn",
-                ]
-                for pattern in submit_patterns:
-                    try:
-                        await self._page.click(pattern, timeout=2000)
-                        logger.info("Submitted password")
-                        break
-                    except Exception:
-                        continue
-        except Exception:
-            pass  # No password required
-
-        # Method 4: Click final join button
+        # Save debug screenshot
         try:
-            join_btn_patterns = [
-                "button:has-text('Join Meeting')",
-                "button:has-text('Join')",
-                "button:has-text('加入会议')",
-                "#joinBtn",
-                "[role='button']:has-text('Join')",
-            ]
-            for pattern in join_btn_patterns:
-                try:
-                    await self._page.click(pattern, timeout=2000)
-                    logger.info(f"Clicked join button: {pattern}")
-                    await asyncio.sleep(3)
-                    break
-                except Exception:
-                    continue
+            await self._page.screenshot(path="./logs/zoom_join_page.png")
+            logger.info("Debug screenshot saved to ./logs/zoom_join_page.png")
         except Exception:
             pass
 
+        # ============================================================
+        # Step 1: Fill Meeting Passcode (if the field exists)
+        # ============================================================
+        passcode_filled = False
+        if self.meeting_password:
+            try:
+                # Try multiple selectors for the passcode/password field
+                passcode_selectors = [
+                    "input[type='password']",
+                    "input[name='pass']",
+                    "input[name='password']",
+                    "input[id='input-for-pwd']",
+                    "input[aria-label*='Passcode']",
+                    "input[aria-label*='passcode']",
+                    "input[aria-label*='Password']",
+                    "input[placeholder*='passcode']",
+                    "input[placeholder*='Passcode']",
+                ]
+                for sel in passcode_selectors:
+                    try:
+                        el = await self._page.wait_for_selector(sel, timeout=2000)
+                        if el and await el.is_visible():
+                            await el.fill("")  # Clear first
+                            await el.fill(self.meeting_password)
+                            logger.info(f"Filled passcode using selector: {sel}")
+                            passcode_filled = True
+                            await asyncio.sleep(0.5)
+                            break
+                    except Exception:
+                        continue
+
+                if not passcode_filled:
+                    logger.warning("Could not find passcode input field")
+            except Exception as e:
+                logger.warning(f"Error filling passcode: {e}")
+
+        # ============================================================
+        # Step 2: Fill Your Name
+        # ============================================================
+        name_filled = False
+        try:
+            # Strategy A: Use Playwright's get_by_label (most reliable for accessible pages)
+            try:
+                name_loc = self._page.get_by_label("Your Name")
+                if await name_loc.count() > 0:
+                    await name_loc.fill(self.display_name)
+                    logger.info("Filled name using get_by_label('Your Name')")
+                    name_filled = True
+                    await asyncio.sleep(0.5)
+            except Exception:
+                pass
+
+            # Strategy B: Use Playwright's get_by_placeholder
+            if not name_filled:
+                try:
+                    for placeholder_text in ["Your Name", "your name", "Name", "name", "名字", "姓名"]:
+                        name_loc = self._page.get_by_placeholder(placeholder_text)
+                        if await name_loc.count() > 0:
+                            await name_loc.fill(self.display_name)
+                            logger.info(f"Filled name using get_by_placeholder('{placeholder_text}')")
+                            name_filled = True
+                            await asyncio.sleep(0.5)
+                            break
+                except Exception:
+                    pass
+
+            # Strategy C: Find all visible text inputs, skip the passcode one, fill the other
+            if not name_filled:
+                try:
+                    all_inputs = await self._page.query_selector_all("input")
+                    text_inputs = []
+                    for inp in all_inputs:
+                        if not await inp.is_visible():
+                            continue
+                        inp_type = await inp.get_attribute("type") or "text"
+                        if inp_type in ("text", ""):
+                            text_inputs.append(inp)
+
+                    if len(text_inputs) == 1:
+                        # Only one visible text input = must be the name field
+                        await text_inputs[0].fill(self.display_name)
+                        logger.info("Filled name using single visible text input")
+                        name_filled = True
+                        await asyncio.sleep(0.5)
+                    elif len(text_inputs) > 1:
+                        # Multiple text inputs: fill the second one (first is likely passcode)
+                        await text_inputs[-1].fill(self.display_name)
+                        logger.info("Filled name using last visible text input")
+                        name_filled = True
+                        await asyncio.sleep(0.5)
+                except Exception as e:
+                    logger.debug(f"Strategy C failed: {e}")
+
+            # Strategy D: CSS selector fallback
+            if not name_filled:
+                css_selectors = [
+                    "input[id='input-for-name']",
+                    "input[name='input-for-name']",
+                    "input[name='uname']",
+                    "input[name='un']",
+                ]
+                for sel in css_selectors:
+                    try:
+                        el = await self._page.wait_for_selector(sel, timeout=1500)
+                        if el and await el.is_visible():
+                            await el.fill(self.display_name)
+                            logger.info(f"Filled name using CSS: {sel}")
+                            name_filled = True
+                            await asyncio.sleep(0.5)
+                            break
+                    except Exception:
+                        continue
+
+            if not name_filled:
+                logger.error("Could NOT fill name field! Bot may not be able to join.")
+                logger.error("Please manually type a name in the browser and click Join.")
+
+        except Exception as e:
+            logger.error(f"Error filling name: {e}")
+
+        # ============================================================
+        # Step 3: Click Join button
+        # ============================================================
+        await asyncio.sleep(1)
+        join_clicked = False
+        try:
+            # Try Playwright text-based locator first
+            join_loc = self._page.get_by_role("button", name="Join")
+            if await join_loc.count() > 0:
+                await join_loc.click()
+                logger.info("Clicked Join button via get_by_role")
+                join_clicked = True
+        except Exception:
+            pass
+
+        if not join_clicked:
+            join_btn_patterns = [
+                "button:has-text('Join')",
+                "button:has-text('加入')",
+                "button[type='submit']",
+                "#joinBtn",
+            ]
+            for pattern in join_btn_patterns:
+                try:
+                    await self._page.click(pattern, timeout=3000)
+                    logger.info(f"Clicked join button: {pattern}")
+                    join_clicked = True
+                    break
+                except Exception:
+                    continue
+
+        if not join_clicked:
+            logger.error("Could not click Join button! Please click it manually.")
+
+        # Wait for meeting to load
         logger.info("Waiting for meeting to load...")
-        await asyncio.sleep(5)
+        await asyncio.sleep(8)
+
+        # Save post-join screenshot
+        try:
+            await self._page.screenshot(path="./logs/zoom_after_join.png")
+            logger.info("Post-join screenshot saved to ./logs/zoom_after_join.png")
+        except Exception:
+            pass
 
         # Enable live captions
         await self._enable_captions()

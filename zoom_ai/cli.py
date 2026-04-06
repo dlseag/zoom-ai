@@ -233,6 +233,57 @@ def setup_parser() -> argparse.ArgumentParser:
         help="Disable speaker identification",
     )
 
+    # TalkingHead avatar server command
+    th_server_parser = subparsers.add_parser("start-avatar-server", help="Start TalkingHead 3D avatar WebSocket server for OBS Browser Source")
+    th_server_parser.add_argument(
+        "--port", "-p",
+        type=int,
+        default=8765,
+        help="WebSocket server port (default: 8765)",
+    )
+    th_server_parser.add_argument(
+        "--voice",
+        default="zh-CN-XiaoxiaoNeural",
+        help="TTS voice name (default: zh-CN-XiaoxiaoNeural)",
+    )
+
+    # TalkingHead test command
+    th_test_parser = subparsers.add_parser("test-talking-head", help="Test TalkingHead 3D avatar with sample TTS speech")
+    th_test_parser.add_argument(
+        "--port", "-p",
+        type=int,
+        default=8765,
+        help="WebSocket server port (default: 8765)",
+    )
+    th_test_parser.add_argument(
+        "--text", "-t",
+        default="你好，我是你的AI助手。很高兴见到你！",
+        help="Text to speak for testing",
+    )
+    th_test_parser.add_argument(
+        "--voice",
+        default="zh-CN-XiaoxiaoNeural",
+        help="TTS voice name",
+    )
+    th_test_parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Don't auto-open browser",
+    )
+
+    # Interactive avatar command
+    interactive_parser = subparsers.add_parser("start-interactive", help="Start the fully interactive AI assistant (Listening + Thinking + Avatar).")
+    interactive_parser.add_argument("--host", default="0.0.0.0", help="Host to bind WebSocket server.")
+    interactive_parser.add_argument("--port", default=8765, type=int, help="Port to bind WebSocket server.")
+    interactive_parser.add_argument("--tts", default="piper", help="TTS provider (piper, edge, azure).")
+    interactive_parser.add_argument("--voice", default="en_US-hfc_female-medium", help="TTS voice.")
+    interactive_parser.add_argument("--wlk-url", default="ws://localhost:8000/asr", help="WhisperLiveKit server URL.")
+    interactive_parser.add_argument("--llm", default="openai", help="LLM provider (openai, gemini, ollama).")
+    interactive_parser.add_argument("--audio-device", default=None, help="Audio input device name (e.g. 'BlackHole 2ch'). Default: system default.")
+    interactive_parser.add_argument("--monitor-device", default=None, help="Output device to forward captured audio for monitoring (e.g. 'MacBook Pro Speakers'). Enables hearing Zoom audio while capturing through BlackHole.")
+    interactive_parser.add_argument("--no-browser", action="store_true", help="Do not open browser automatically.")
+    interactive_parser.add_argument("--stt", default="auto", choices=["deepgram", "wlk", "auto"], help="STT backend: deepgram (cloud, fast), wlk (local whisper), auto (deepgram if key exists).")
+
     return parser
 
 
@@ -520,6 +571,45 @@ async def cmd_test_wlk_enhanced(args: argparse.Namespace):
     return exit_code
 
 
+async def cmd_start_avatar_server(args: argparse.Namespace):
+    """Handle start-avatar-server command - Start TalkingHead WebSocket server."""
+    from zoom_ai.talking_head.ws_server import run_server
+
+    logger.info("Starting TalkingHead 3D Avatar Server...")
+    logger.info(f"Port: {args.port}")
+    logger.info(f"TTS Voice: {args.voice}")
+    logger.info(f"")
+    logger.info(f"=== OBS Setup ===")
+    logger.info(f"1. OBS → Sources → + → Browser Source")
+    logger.info(f"2. URL: http://localhost:{args.port}")
+    logger.info(f"3. Width: 1280, Height: 720")
+    logger.info(f"4. Enable 'Start Virtual Camera' in OBS")
+    logger.info(f"=================")
+
+    await run_server(
+        port=args.port,
+        tts_voice=args.voice,
+    )
+
+
+async def cmd_test_talking_head(args: argparse.Namespace):
+    """Handle test-talking-head command - Test TalkingHead with sample speech."""
+    from zoom_ai.talking_head.ws_server import test_talking_head
+
+    logger.info("Testing TalkingHead 3D Avatar...")
+    logger.info(f"Port: {args.port}")
+    logger.info(f"Text: {args.text}")
+    logger.info(f"Voice: {args.voice}")
+
+    exit_code = await test_talking_head(
+        port=args.port,
+        text=args.text,
+        tts_voice=args.voice,
+        open_browser=not args.no_browser,
+    )
+    return exit_code
+
+
 async def cmd_test_avatar(args: argparse.Namespace):
     """Handle test-avatar command."""
     from zoom_ai.avatar import AvatarRendererFactory
@@ -592,9 +682,138 @@ def main():
     elif args.command == "test-wlk-enhanced":
         exit_code = asyncio.run(cmd_test_wlk_enhanced(args))
         sys.exit(exit_code)
+    elif args.command == "start-avatar-server":
+        asyncio.run(cmd_start_avatar_server(args))
+    elif args.command == "test-talking-head":
+        exit_code = asyncio.run(cmd_test_talking_head(args))
+        sys.exit(exit_code)
+    elif args.command == "start-interactive":
+        asyncio.run(cmd_start_interactive(args))
     else:
         parser.print_help()
         sys.exit(1)
+
+
+
+async def cmd_start_interactive(args: argparse.Namespace):
+    """
+    Start the fully interactive AI assistant (Listening + Thinking + Avatar).
+    """
+    logger.info("Starting interactive Zoom AI Assistant...")
+    
+    # 1. Setup Brain
+    from zoom_ai.brain.llm_client import create_llm_client
+    from zoom_ai.brain.ai_brain import AIBrain
+    
+    try:
+        if args.llm == "openai":
+            key = settings.openai_api_key
+        elif args.llm == "gemini":
+            key = getattr(settings, "gemini_api_key", "")
+        else:
+            key = ""
+            
+        llm_client = create_llm_client(
+            provider=args.llm, 
+            api_key=key, 
+            model=settings.openai_model if args.llm == "openai" else None,
+            base_url=settings.openai_base_url if args.llm == "openai" else None
+        )
+        brain = AIBrain(llm_client=llm_client, bot_name=settings.bot_name)
+    except Exception as e:
+        logger.error(f"Failed to initialize AI Brain: {e}")
+        return
+        
+    # 2. Setup STT Streamer (Deepgram or WLK)
+    stt_backend = args.stt
+    if stt_backend == "auto":
+        stt_backend = "deepgram" if settings.deepgram_api_key else "wlk"
+    
+    if stt_backend == "deepgram":
+        from zoom_ai.deepgram_stt import DeepgramStreamer
+        if not settings.deepgram_api_key:
+            logger.error("DEEPGRAM_API_KEY not set in .env!")
+            return
+        # Build keyword boost list from bot name + wake words.
+        # The ":5" suffix tells Deepgram to weight this word 5x more than default,
+        # reducing misreads like "Penny" → "Paddy" or "Penie".
+        dg_keywords: list[str] = []
+        if settings.bot_name:
+            dg_keywords.append(f"{settings.bot_name}:5")
+        for w in settings.wake_words.split(","):
+            kw = w.strip()
+            if kw and kw.lower() != settings.bot_name.lower():
+                dg_keywords.append(f"{kw}:3")
+
+        streamer = DeepgramStreamer(
+            api_key=settings.deepgram_api_key,
+            language="en",
+            audio_device=args.audio_device,
+            monitor_device=args.monitor_device,
+            keywords=dg_keywords,
+        )
+        logger.info("[STT] Using Deepgram real-time streaming")
+
+    else:
+        from zoom_ai.wlk_captions import WhisperLiveKitStreamer
+        streamer = WhisperLiveKitStreamer(
+            server_url=args.wlk_url,
+            audio_device=args.audio_device,
+            monitor_device=args.monitor_device,
+        )
+        logger.info("[STT] Using WhisperLiveKit (local Whisper)")
+    
+    # 3. Setup TalkingHead
+    from zoom_ai.talking_head.ws_server import TalkingHeadServer
+    head = TalkingHeadServer(host=args.host, port=args.port, tts_provider=args.tts, tts_voice=args.voice)
+    
+    # 4. Setup Orchestrator
+    from zoom_ai.orchestrator.wake_detector import WakeDetector
+    from zoom_ai.orchestrator.conversation_orchestrator import ConversationOrchestrator
+    
+    wake_words = [w.strip() for w in settings.wake_words.split(",")]
+    detector = WakeDetector(
+        mode=settings.wake_mode,
+        wake_words=wake_words,
+        bot_name=settings.bot_name,
+        fuzzy_threshold=settings.wake_fuzzy_threshold,
+    )
+    
+    orchestrator = ConversationOrchestrator(
+        wlk_streamer=streamer,
+        brain=brain,
+        talking_head=head,
+        wake_detector=detector,
+        silence_timeout=settings.silence_timeout,
+        listening_timeout=settings.listening_timeout,
+        echo_cooldown=settings.echo_cooldown
+    )
+
+    async def run_all():
+        # Start individual components
+        await head.start()
+        await streamer.start()
+        await orchestrator.start()
+        
+        if not args.no_browser:
+            import webbrowser
+            url = f"http://localhost:{args.port}"
+            logger.info(f"Opening browser: {url}")
+            webbrowser.open(url)
+            
+        logger.info("[Interactive] AI Assistant is running! Say the wake word to test.")
+        
+        try:
+            # Run forever
+            await asyncio.Event().wait()
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            logger.info("Shutting down...")
+        finally:
+            await orchestrator.stop()
+            await streamer.stop()
+            await head.stop()
+
+    await run_all()
 
 
 if __name__ == "__main__":

@@ -1,347 +1,107 @@
-# Zoom AI 虚拟人会议助理
+# Zoom AI - 极速实时虚拟人会议助理
 
-服务器端多实例虚拟人会议助理，可加入多个Zoom会议，以虚拟人形象参与会议。
+Zoom AI 是一个专为全双工实时交互设计的虚拟人增强会议助理。摆脱了传统的 HTTP 轮询和高延迟云端链路，通过本地虚拟摄像头、系统级音频路由黑科技与最顶级的流式 AI 基础设施组合，实现了“秒回级”的自然语音交互体验。它无需依赖繁重的 Zoom SDK，直接以与会嘉宾的身份无缝加入任何在线会议。
 
-## 特性
+## 🎯 核心特性与架构选型
 
-- **虚拟摄像头**: 使用 v4l2loopback (Linux) 创建虚拟摄像头
-- **TTS语音**: 支持 Edge (免费)、Azure、ElevenLabs
-- **虚拟人渲染**: 静态图片 / SadTalker 动画
-- **多实例**: 单服务器运行多个 Bot 实例
-- **Docker部署**: 完整的容器化支持
-- **字幕读取**:
-  - **DOM 方式**: 监听 Zoom web 端字幕元素
-  - **Whisper 音频**: 批处理转录 (稳定)
-  - **WhisperLiveKit**: 超低延迟流式转录 + 说话人识别 ⭐推荐
+为了实现极致的低延迟和自然对话流（响应时间缩减至 1 秒左右），我们在各个核心节点均选用了能提供最低延迟的技术栈：
 
-## 快速开始
+- **STT (语音转文字) - [Deepgram]**
+  - **为何选择**：利用其原生的极速 WebSocket 流式听写能力，替代了原始的 Whisper 批处理或 WhisperLiveKit。配合内部自带的毫秒级 Endpointing（VAD），它能最快察觉到用户的停顿并完成语义截断。
+- **LLM (大语言模型) - [Groq]**
+  - **为何选择**：配备 LPU (Language Processing Unit) 芯片的 Groq 提供了业内最惊人的 Token 生成速度（Llama-3.1-8b-instant）。配合极致的系统 Prompt 与短文本截断，能做到在用户话音刚落的瞬间就开始输出。
+- **TTS (文字转语音) - [Piper / Edge]**
+  - **为何选择**：主推本地部署的 [Piper TTS](https://github.com/rhasspy/piper)，基于 ONNX 纯本地推理，零网络通信延迟。
+- **Avatar (虚拟人驱动) - [TalkingHead]**
+  - **为何选择**：摒弃笨重的 SadTalker/离线渲染方案，采用了 WebGL 驱动的轻量级 3D 互动建模（TalkingHead）。通过本地 WebSocket 服务实时推送口型指令，实现超清流畅的唇形同步与表情微动。
+- **虚拟设备与路由层**
+  - **视频注入**：Linux 下的 `v4l2loopback` 或 macOS/Windows 下的虚拟摄像头机制（如 OBS Virtual Camera），直接作为物理摄像头被 Zoom 读取。
+  - **音频窃听与注入**：借助 **BlackHole**（macOS）或虚拟声卡，实现应用级别的音频捕获（听清参会者）与定向注入（AI 发言直接传给麦克风），彻底脱离 Zoom 官方 API 的封闭限制。
 
-### 1. 安装 uv
+---
 
-[uv](https://github.com/astral-sh/uv) 是极速的 Python 包管理器：
+## 🚀 安装步骤
 
+1. **安装环境管理工具 `uv`**
+   [uv](https://github.com/astral-sh/uv) 是一个极速的 Python 依赖项和虚拟环境管理器：
+   ```bash
+   curl -LsSf https://astral.sh/uv/install.sh | sh
+   ```
+   *macOS/Linux 也推荐顺手安装好系统音频拦截依赖：macOS 下需安装 `BlackHole 2ch` 虚拟声卡。*
+
+2. **克隆项目并安装依赖**
+   ```bash
+   git clone https://github.com/your-username/zoom-ai.git
+   cd zoom-ai
+   uv sync
+   ```
+
+3. **配置环境变量 (.env)**
+   复制环境变量模板并填入你的 API 密钥：
+   ```bash
+   cp .env.example .env
+   ```
+   **必须配置的关键配置项如下**：
+   ```env
+   # LLM 配置 (基于 Groq)
+   LLM_PROVIDER=openai
+   OPENAI_BASE_URL=https://api.groq.com/openai/v1
+   OPENAI_API_KEY=gsk_your_groq_api_key_here
+   OPENAI_MODEL=llama-3.1-8b-instant
+   
+   # STT 配置 (基于 Deepgram)
+   DEEPGRAM_API_KEY=your_deepgram_api_key_here
+   
+   # TTS 配置 (使用 Piper)
+   TTS_PROVIDER=piper
+   TTS_VOICE=zh-CN-XiaoxiaoNeural # 如果用 Edge 需要
+   ```
+
+4. **安装与初始化 Piper TTS（如果选用本地 TTS）**
+   如果 `TTS_PROVIDER` 选择了 `piper`，需要确保项目中已经下载了对应的 ONNX 模型文件（通常存放在 `assets/models/` 目录下）：
+   ```bash
+   # 比如下载一个高质量的女声模型
+   mkdir -p assets/models
+   wget -O assets/models/en_US-hfc_female-medium.onnx https://github.com/rhasspy/piper/releases/download/...
+   ```
+
+5. **配置音频输出 (macOS 用户环境为例)**
+   打开系统“音频 MIDI 设置”（Audio MIDI Setup），确保 Zoom 的扬声器输出已经桥接至 `BlackHole 2ch` 并在脚本中将其指定为 AI 的录音源，从而避免传统的多重回声和漏音。
+
+---
+
+## ⚡ 运行方式
+
+### 启动全双工交互模式 (推荐)
+一键启动虚拟人后端、语音识别、模型推断以及虚拟摄像头直播流。
 ```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
+uv run python -m zoom_ai.cli start-interactive
 ```
 
-### 2. 系统依赖
-
-**Linux (Ubuntu/Debian):**
-```bash
-sudo ./scripts/setup.sh
-```
-
-**macOS:**
-```bash
-./scripts/setup-macos.sh
-```
-
-### 3. 安装依赖
-
-```bash
-# uv 会自动创建虚拟环境并安装 pyproject.toml 中的依赖
-uv sync
-
-# 安装 Playwright 浏览器
-uv run playwright install chromium
-```
-
-### 4. 配置
-
-```bash
-cp .env.example .env
-nano .env  # 编辑配置
-```
-
-### 5. 运行
-
-```bash
-# 测试虚拟摄像头 (Linux)
-uv run python -m zoom_ai.cli test-camera
-
-# 方式1: DOM 字幕读取 (需要加入 Zoom 会议)
-uv run python -m zoom_ai.cli test-captions --meeting-id "xxx" --duration 60
-
-# 方式2: 音频转录 (使用 Whisper，直接捕获麦克风音频)
-uv run python -m zoom_ai.cli test-audio-captions --model base --duration 60
-
-# 启动单个实例
-uv run python -m zoom_ai.cli start --meeting-id "xxx" --meeting-password "xxx"
-
-# 启动多实例
-uv run python -m zoom_ai.cli start --instances 3
-```
-
-## 测试功能说明
-
-### 1. 测试虚拟摄像头输出
-验证虚拟摄像头设备是否正常工作：
-```bash
-uv run python -m zoom_ai.cli test-camera --device /dev/video0
-```
-**效果**: 在虚拟摄像头中看到渐变色彩测试图案，持续10秒。
-
-### 2. 测试 Whisper 音频转录（终端显示）
-从麦克风捕获音频并使用 Whisper 转录，结果显示在终端：
-```bash
-# 中文转录（base 模型）
-uv run python -m zoom_ai.cli test-audio-captions --model base --language zh --duration 60
-
-# 英文转录
-uv run python -m zoom_ai.cli test-audio-captions --model base --language en --duration 60
-```
-**效果**: 终端实时显示转录文字，支持中英文自动识别。
-
-### 3. 测试 Whisper + 虚拟摄像头集成（推荐）
-从麦克风捕获音频，转录后叠加显示在虚拟摄像头画面上：
-```bash
-# 使用独立测试脚本
-python whisper_camera_overlay.py 60
-
-# 或使用 CLI 命令
-uv run python -m zoom_ai.cli test-wlk-camera --server-url ws://localhost:8000/asr --language zh --duration 60
-```
-**效果**:
-- 虚拟摄像头显示渐变背景 + 时间戳
-- 麦克风说话时，转录文字实时叠加在画面底部
-- 支持中文显示
-- 可在 Zoom 会议中直接看到字幕效果
-
-### 4. 测试 WhisperLiveKit 流式转录（超低延迟）
-需要先启动 WLK 服务器：
-```bash
-# 终端1: 启动 WLK 服务器
-uv run wlk --model base --language zh
-
-# 终端2: 测试 WLK 转录
-uv run python -m zoom_ai.cli test-wlk --duration 60
-
-# 或测试 WLK + 虚拟摄像头集成
-uv run python -m zoom_ai.cli test-wlk-camera --diarization --duration 60
-```
-**效果**:
-- 超低延迟转录（< 500ms）
-- 可选说话人识别（需要 NeMo）
-- 字幕叠加显示在虚拟摄像头
-
-### 5. 测试增强版 WLK 字幕（推荐）⭐
-支持中文显示、多种字幕样式和动画效果：
-```bash
-# 先启动 WLK 服务器（终端1）
-uv run wlk --model base --language zh
-
-# 测试增强版字幕（终端2）- Modern 风格
-uv run python -m zoom_ai.cli test-wlk-enhanced --style modern --duration 60
-
-# 其他风格选项
-uv run python -m zoom_ai.cli test-wlk-enhanced --style chat --duration 60      # 聊天气泡风格
-uv run python -m zoom_ai.cli test-wlk-enhanced --style karaoke --duration 60  # 卡拉OK风格
-uv run python -m zoom_ai.cli test-wlk-enhanced --style subtitle --duration 60 # 传统字幕风格
-```
-**重要提示**: 测试时请**对着麦克风说话**，才能看到字幕效果！系统正在捕获麦克风音频并实时转录。
-
-**效果**:
-- ✅ 完美中文显示
-- ✅ 说话人自动识别和颜色标记
-- ✅ 流畅的淡入/滑动动画
-- ✅ 现代化 UI 设计（圆角边框、阴影）
-- ✅ 多种字幕样式可选
-- ✅ 虚拟摄像头实时输出
-
-**字幕样式对比**:
-| 样式 | 特点 | 适用场景 |
-|-----|------|---------|
-| `modern` | 浮动卡片、说话人标签 | 正式会议、演示 |
-| `chat` | 聊天气泡风格 | 轻松讨论、聊天 |
-| `karaoke` | 居中显示、大字号 | 演讲、表演 |
-| `subtitle` | 传统字幕样式 | 通用场景 |
-
-### 6. 测试中文字符显示
-验证虚拟摄像头是否能正确渲染中文：
-```bash
-python test_chinese_camera.py
-```
-**效果**: 虚拟摄像头显示多种中文测试文字。
-
-## 测试效果对比
-
-| 测试方式 | 延迟 | 说话人识别 | 中文支持 | 显示位置 | 推荐场景 |
-|---------|-----|-----------|---------|---------|---------|
-| DOM 字幕 | 低 | × | ✓ | 终端 | 需要 Zoom 会议 |
-| Whisper | 中(3-5s) | × | ✓ | 终端/摄像头 | 简单转录 |
-| WLK 流式 | 低(<500ms) | ✓ | × | 终端/摄像头 | 实时会议 |
-| WLK 增强版 | 低(<500ms) | ✓ | ✓ | 摄像头 | **推荐** |
-| Whisper+摄像头 | 中(3-5s) | × | ✓ | 摄像头 | 离线演示 |
-
-### 字幕读取功能
-
-Zoom AI 支持三种方式读取会议字幕：
-
-#### 方式1: DOM 监听 (需要加入 Zoom web 会议)
-
-```python
-from zoom_ai import ZoomCaptionsReader, CaptionsLogger
-
-reader = ZoomCaptionsReader(
-    meeting_id="123456789",
-    display_name="AI Assistant"
-)
-
-logger = CaptionsLogger(output_file="captions.txt")
-reader.on_caption(logger.on_caption)
-
-await reader.start()
-# 字幕将实时保存到文件
-```
-
-#### 方式2: Whisper 音频转录 (批处理)
-
-```python
-from zoom_ai import AudioCaptionReader, AudioCaptionLogger
-
-reader = AudioCaptionReader(
-    model_size="base",  # tiny, base, small, medium, large
-    language="zh",      # zh, en, auto
-)
-
-logger = AudioCaptionLogger(output_file="audio_captions.txt")
-reader.on_caption(logger.on_caption)
-
-await reader.start()
-# 直接捕获麦克风音频并转录
-```
-
-#### 方式3: WhisperLiveKit 流式转录 ⭐推荐
-
-**超低延迟 + 说话人识别 + 实时翻译**
-
-```bash
-# 快速安装 (使用脚本)
-./scripts/install-wlk.sh      # Linux/macOS
-scripts\install-wlk.bat        # Windows
-
-# 或手动安装 (最小依赖)
-uv pip install whisperlivekit sounddevice
-
-# 基础模式 (无说话人识别)
-uv run wlk --model base --language zh
-
-# 说话人识别模式 (需要额外安装 NeMo)
-uv run wlk --model base --language zh --diarization
-
-# 在另一个终端测试
-uv run python -m zoom_ai.cli test-wlk --duration 60
-```
-
-**启用说话人识别:**
-```bash
-# 安装 NeMo (约 1GB)
-uv pip install "git+https://github.com/NVIDIA/NeMo.git@main#egg=nemo_toolkit[asr]"
-
-# 然后使用 --diarization 参数
-uv run wlk --model base --language zh --diarization
-```
-
-**macOS 用户注意**: 如果 pyaudio 安装失败，可以手动安装 portaudio:
-```bash
-brew install portaudio
-uv pip install pyaudio
-```
-不过 `sounddevice` 已经足够使用，pyaudio 是可选的。
-
-```python
-from zoom_ai import WhisperLiveKitStreamer, WLKCaptionLogger
-
-streamer = WhisperLiveKitStreamer(
-    server_url="ws://localhost:8000/asr",
-    language="zh",
-    diarization=True,  # 说话人识别
-)
-
-logger = WLKCaptionLogger(output_file="wlk_captions.txt")
-streamer.on_caption(logger.on_caption)
-
-await streamer.start()
-# 超低延迟实时转录 + 自动识别说话人
-```
-# 直接捕获系统音频并转录
-```
-
-# 字幕将实时保存到文件
-```
-
-## 架构
-
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                         服务器 (Linux)                               │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐                  │
-│  │  Zoom Bot   │  │  Zoom Bot   │  │  Zoom Bot   │  ← 多实例         │
-│  │  Instance 1 │  │  Instance 2 │  │  Instance N │                  │
-│  └──────┬──────┘  └──────┬──────┘  └──────┬──────┘                  │
-│         │                │                │                          │
-│         ▼                ▼                ▼                          │
-│  ┌─────────────────────────────────────────────────────┐            │
-│  │         v4l2loopback 虚拟摄像头设备                   │            │
-│  │    /dev/video0, /dev/video1, /dev/video2...         │            │
-│  └─────────────────────────────────────────────────────┘            │
-│         ▲                                                            │
-│         │                                                            │
-│  ┌──────┴──────────────────────────────────────────────────┐        │
-│  │  FFmpeg 推流 + 虚拟人渲染                                  │        │
-│  │  (SadTalker/MuseTalk + TTS)                              │        │
-│  └─────────────────────────────────────────────────────────┘        │
-│                                                                     │
-│  ┌─────────────────────────────────────────────────────┐            │
-│  │           字幕读取 (三种方式)                          │            │
-│  │  ┌───────────┐  ┌───────────┐  ┌─────────────┐      │            │
-│  │  │ DOM 监听  │  │ Whisper   │  │WLK 流式     │      │            │
-│  │  │          │  │ 批处理    │  │ ⭐推荐     │      │            │
-│  │  └───────────┘  └───────────┘  └─────────────┘      │            │
-│  └─────────────────────────────────────────────────────┘            │
-└─────────────────────────────────────────────────────────────────────┘
-```
-
-## 项目结构
-
-```
-zoom-ai/
-├── zoom_ai/
-│   ├── bot/              # Zoom机器人核心
-│   ├── avatar/           # 虚拟人渲染
-│   ├── tts/              # 文字转语音
-│   ├── camera/           # 虚拟摄像头管理
-│   ├── captions.py       # DOM字幕读取
-│   ├── audio_captions.py # Whisper音频转录
-│   ├── wlk_captions.py   # WhisperLiveKit流式转录
-│   └── config/           # 配置
-├── docker/               # Docker配置
-├── scripts/              # 安装脚本
-├── pyproject.toml        # 项目配置 (uv)
-└── .python-version       # Python版本
-```
-
-## 技术栈
-
-| 组件 | 技术选型 |
-|------|----------|
-| 虚拟人动画 | SadTalker / MuseTalk |
-| 虚拟摄像头 | v4l2loopback |
-| 视频推流 | FFmpeg |
-| TTS服务 | Azure / ElevenLabs / Edge TTS |
-| 字幕读取(DOM) | Playwright |
-| 字幕读取(Whisper) | OpenAI Whisper + sounddevice |
-| 字幕读取(WLK) | WhisperLiveKit (Simul-Whisper + Sortformer) |
-| 包管理 | uv |
-| 容器化 | Docker |
-
-## 开源参考
-
-- [SadTalker](https://github.com/OpenTalker/SadTalker) - 音频驱动的说话人头像动画
-- [v4l2loopback](https://github.com/umlaeute/v4l2loopback) - Linux虚拟摄像头
-- [WhisperLiveKit](https://github.com/QuentinFuxa/WhisperLiveKit) - 超低延迟流式转录
-- [Building a Zoom Bot](https://www.recall.ai/blog/how-to-build-a-zoom-bot) - Zoom机器人开发指南
-
-## License
-
-MIT
+系统启动后，你将会看到如下链路被激活：
+1. 建立 TalkingHead 本地服务（加载虚拟人 WebGL 窗口）。
+2. 在后台静默捕获虚拟系统声卡音频。
+3. Deepgram 的 WebSocket 流开启监听。
+4. 在 Zoom 中将摄像头选为 "ZoomAI Camera" 或者直接截取生成的虚拟人页面。
+
+当用户说出唤醒词并停顿后（`SILENCE_TIMEOUT`），系统将会在 ~1 秒内通过 Groq 秒生文稿并依靠 Piper 发出声音驱动唇形。
+
+---
+
+## 🛠 开发与测试命令速查
+
+- **测试虚拟摄像头输出**
+  ```bash
+  uv run python -m zoom_ai.cli test-camera
+  ```
+- **测试 TTS 合成模块**
+  ```bash
+  uv run python -m zoom_ai.cli test-tts --text "这是一条测试语音"
+  ```
+- **测试单独的对话管线**
+  ```bash
+  uv run python -m zoom_ai.test_audio 5 # 录音 5 秒测试是否有声音输入
+  ```
+
+## 📝 License
+MIT License

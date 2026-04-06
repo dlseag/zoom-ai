@@ -32,19 +32,43 @@ class AudioCaptionEvent:
 class AudioCapturer:
     """Captures system audio using sounddevice or pyaudio."""
 
-    def __init__(self, sample_rate: int = 16000, channels: int = 1):
+    def __init__(self, sample_rate: int = 16000, channels: int = 1, device: Optional[str] = None, monitor_device: Optional[str] = None, gain: float = 1.0):
         """
         Initialize audio capturer.
 
         Args:
             sample_rate: Audio sample rate (16kHz for Whisper).
             channels: Number of audio channels (1=mono).
+            device: Audio input device name or index. None = system default.
+            monitor_device: Output device name to forward captured audio for monitoring.
+            gain: Audio amplification factor. Virtual devices like BlackHole
+                  deliver very weak signals; use 20-50 to boost.
         """
         self.sample_rate = sample_rate
         self.channels = channels
+        self.device = device
+        self.monitor_device = monitor_device
+        self.gain = gain
         self.is_recording = False
         self.audio_queue: queue.Queue[np.ndarray] = queue.Queue()
         self.stream = None
+        self._monitor_stream = None
+
+    def _resolve_device_id(self, sd, device_name: Optional[str], direction: str = 'input'):
+        """Resolve device name to device index."""
+        if device_name is None or isinstance(device_name, int):
+            return device_name
+
+        devs = sd.query_devices()
+        for i, d in enumerate(devs):
+            if device_name.lower() in d['name'].lower():
+                if direction == 'input' and d['max_input_channels'] > 0:
+                    return i
+                elif direction == 'output' and d['max_output_channels'] > 0:
+                    return i
+
+        logger.warning(f"Audio device '{device_name}' not found for {direction}, using default")
+        return None
 
     def start(self):
         """Start audio capture."""
@@ -53,25 +77,110 @@ class AudioCapturer:
 
             self.is_recording = True
 
-            def audio_callback(indata, frames, time, status):
-                """Callback for audio stream."""
-                if status:
-                    logger.warning(f"Audio callback status: {status}")
+            # Resolve input device
+            device_id = self._resolve_device_id(sd, self.device, 'input')
 
-                # sounddevice returns float32 by default, convert to float32
-                audio_data = indata[:, 0].copy().astype(np.float32)
-                self.audio_queue.put(audio_data)
+            # Monitor mode: use sd.Stream full-duplex at 48kHz (native BlackHole rate)
+            # This is the ONLY method proven to work with BlackHole + Zoom on macOS.
+            # sd.InputStream at 16kHz fails to capture audio from BlackHole.
+            monitor_id = None
+            if self.monitor_device:
+                monitor_id = self._resolve_device_id(sd, self.monitor_device, 'output')
 
-            self.stream = sd.InputStream(
-                samplerate=self.sample_rate,
-                channels=self.channels,
-                dtype=np.float32,  # Explicitly set dtype
-                callback=audio_callback,
-                blocksize=1600,  # 100ms blocks
-            )
+            # Auto-detect BlackHole: must use 48kHz native rate on macOS
+            # sd.InputStream at 16kHz fails to capture audio from BlackHole.
+            input_dev_info = sd.query_devices(device_id or sd.default.device[0])
+            is_virtual_device = 'blackhole' in input_dev_info['name'].lower()
 
-            self.stream.start()
-            logger.info(f"Audio capture started: {self.sample_rate}Hz")
+            if monitor_id is not None:
+                # Full-duplex mode: capture at 48kHz + forward to speakers
+                monitor_dev = sd.query_devices(monitor_id)
+                logger.info(f"Audio capture (full-duplex 48kHz): '{input_dev_info['name']}' → '{monitor_dev['name']}'")
+
+                native_rate = 48000
+                native_blocksize = 4800  # 100ms at 48kHz
+                downsample_ratio = native_rate // self.sample_rate  # 48000/16000 = 3
+
+                def duplex_callback(indata, outdata, frames, time_info, status):
+                    """Full-duplex callback: capture + forward to speakers."""
+                    if status:
+                        logger.warning(f"Audio duplex status: {status}")
+
+                    # Forward audio to speakers (outdata = monitor output)
+                    outdata[:] = indata
+
+                    # Downsample 48kHz → 16kHz for Whisper
+                    mono = indata[:, 0].copy().astype(np.float32)
+                    n = len(mono) // downsample_ratio * downsample_ratio
+                    downsampled = mono[:n].reshape(-1, downsample_ratio).mean(axis=1).astype(np.float32)
+                    self.audio_queue.put(downsampled)
+
+                self.stream = sd.Stream(
+                    device=(device_id, monitor_id),
+                    samplerate=native_rate,
+                    channels=2,
+                    dtype=np.float32,
+                    callback=duplex_callback,
+                    blocksize=native_blocksize,
+                )
+                self.stream.start()
+                logger.info(f"Audio capture started: {native_rate}Hz (downsampling to {self.sample_rate}Hz)")
+
+            elif is_virtual_device:
+                # BlackHole detected without monitor: use 48kHz InputStream + software downsampling
+                # CRITICAL: must open with channels=2 matching BlackHole's native config.
+                # Opening with channels=1 causes CoreAudio to deliver near-silence.
+                native_rate = 48000
+                native_channels = 2  # Must match BlackHole 2ch
+                native_blocksize = 4800  # 100ms at 48kHz
+                downsample_ratio = native_rate // self.sample_rate  # 3
+
+                logger.info(f"Virtual audio device detected: '{input_dev_info['name']}', using {native_rate}Hz, {native_channels}ch")
+
+                def virtual_callback(indata, frames, time_info, status):
+                    """Capture at 48kHz stereo, extract mono, and downsample to 16kHz."""
+                    if status:
+                        logger.warning(f"Audio virtual status: {status}")
+                    # Combine all channels into mono to avoid missing audio on a specific channel
+                    # CRITICAL: Zoom output to BlackHole is extremely quiet. Multiply by 30x to boost signal
+                    # and clip to prevent audio distortion/overflow.
+                    mono = indata.mean(axis=1).astype(np.float32) * 30.0
+                    mono = np.clip(mono, -1.0, 1.0)
+                    
+                    n = len(mono) // downsample_ratio * downsample_ratio
+                    downsampled = mono[:n].reshape(-1, downsample_ratio).mean(axis=1).astype(np.float32)
+                    self.audio_queue.put(downsampled)
+
+                self.stream = sd.InputStream(
+                    device=device_id,
+                    samplerate=native_rate,
+                    channels=native_channels,
+                    dtype=np.float32,
+                    callback=virtual_callback,
+                    blocksize=native_blocksize,
+                )
+                self.stream.start()
+                logger.info(f"Audio capture started: {native_rate}Hz → {self.sample_rate}Hz, device: '{input_dev_info['name']}'")
+
+            else:
+                # Standard mode: physical mic, use 16kHz directly
+                def audio_callback(indata, frames, time, status):
+                    """Callback for audio stream."""
+                    if status:
+                        logger.warning(f"Audio callback status: {status}")
+                    audio_data = indata[:, 0].copy().astype(np.float32)
+                    self.audio_queue.put(audio_data)
+
+                self.stream = sd.InputStream(
+                    device=device_id,
+                    samplerate=self.sample_rate,
+                    channels=self.channels,
+                    dtype=np.float32,
+                    callback=audio_callback,
+                    blocksize=1600,  # 100ms at 16kHz
+                )
+                self.stream.start()
+                logger.info(f"Audio capture started: {self.sample_rate}Hz, device: '{input_dev_info['name']}'")
 
         except ImportError:
             # Fallback to pyaudio
@@ -103,6 +212,18 @@ class AudioCapturer:
         self.stream.start_stream()
         logger.info(f"Audio capture started (pyaudio): {self.sample_rate}Hz")
 
+    def _monitor_loop(self):
+        """Thread loop to write audio to monitor output stream."""
+        while self.is_recording:
+            try:
+                data = self._monitor_queue.get(timeout=0.1)
+                if self._monitor_stream is not None:
+                    self._monitor_stream.write(data)
+            except queue.Empty:
+                continue
+            except Exception as e:
+                logger.debug(f"Monitor write error: {e}")
+
     def stop(self):
         """Stop audio capture."""
         self.is_recording = False
@@ -112,6 +233,14 @@ class AudioCapturer:
                 self.stream.stop()
             if hasattr(self.stream, 'close'):
                 self.stream.close()
+
+        if self._monitor_stream:
+            try:
+                self._monitor_stream.stop()
+                self._monitor_stream.close()
+            except Exception:
+                pass
+            self._monitor_stream = None
 
         logger.info("Audio capture stopped")
 

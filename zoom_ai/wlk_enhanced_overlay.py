@@ -172,7 +172,11 @@ class EnhancedCaptionRenderer:
         self._max_caption_length = 50
 
     def on_caption(self, event: WLKCaptionEvent):
-        """Handle new caption event - accumulates by speaker, splits at sentence boundaries."""
+        """Handle caption event - Zoom-style in-place overwrite + finalization.
+
+        Partial (is_final=False): overwrite current active line (fast typing + correction)
+        Final (is_final=True): commit current line to history, start fresh
+        """
         speaker_id = event.speaker or "SPEAKER_0"
 
         # Generate friendly speaker name
@@ -180,41 +184,31 @@ class EnhancedCaptionRenderer:
             speaker_num = len(self._speaker_names) + 1
             self._speaker_names[speaker_id] = f"说话人 {speaker_num}"
 
-        # Check if speaker has an active caption
-        if speaker_id in self._current_caption:
-            current = self._current_caption[speaker_id]
-            # Append new text to current caption
-            current.text += event.text
-
-            # Check for sentence boundary or length limit
-            should_split = self._should_split_caption(current.text, event.text)
-
-            if should_split:
-                # Finalize current caption
-                self._captions.append(current)
-                del self._current_caption[speaker_id]
-                logger.info(f"[{self._speaker_names[speaker_id]}] {current.text}")
-            else:
-                # Caption updated in place (will be re-rendered with new text)
-                pass
-        else:
-            # Start new caption for this speaker
+        if event.is_final:
+            # Finalized sentence — commit to history
             caption = CaptionItem(
                 text=event.text,
                 speaker=speaker_id,
                 timestamp=datetime.now(),
-                alpha=0.0,
-                y_offset=self.config.animation.slide_offset if self.config.animation.slide_in else 0
+                alpha=1.0,
+                y_offset=0,
             )
-            self._current_caption[speaker_id] = caption
-
-        # Add any finalized captions to display queue (they accumulate until speaker changes)
-        for sp_id, cap in list(self._current_caption.items()):
-            if sp_id != speaker_id:
-                # Different speaker finished - add their caption to queue
-                self._captions.append(cap)
-                del self._current_caption[sp_id]
-                logger.info(f"[{self._speaker_names[sp_id]}] {cap.text}")
+            self._captions.append(caption)
+            # Clear active caption for this speaker (next partial starts fresh)
+            self._current_caption.pop(speaker_id, None)
+            logger.info(f"[{self._speaker_names[speaker_id]}] {event.text}")
+        else:
+            # Partial — overwrite active line in place (Zoom-style live typing)
+            if speaker_id in self._current_caption:
+                self._current_caption[speaker_id].text = event.text
+            else:
+                self._current_caption[speaker_id] = CaptionItem(
+                    text=event.text,
+                    speaker=speaker_id,
+                    timestamp=datetime.now(),
+                    alpha=0.0,
+                    y_offset=self.config.animation.slide_offset if self.config.animation.slide_in else 0,
+                )
 
     def _should_split_caption(self, full_text: str, new_text: str) -> bool:
         """Determine if caption should be split based on sentence boundary or length."""
